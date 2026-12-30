@@ -16,3 +16,6 @@ __pycache__/
 .env
 *secret*
 wpa_supplicant*
+
+# Photos for the README are allowed
+!docs/*.jpg
