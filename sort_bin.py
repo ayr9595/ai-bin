@@ -1,0 +1,185 @@
+"""The whole thing: wait for an item, figure out what it is, drop it in the right slice.
+
+The item sits on the closed chute. The lid turns to the right slice, the chute
+opens, then the chute closes and the lid goes back home the same way it came.
+
+    python sort_bin.py --manual     # you type the category (tests the mechanics)
+    python sort_bin.py              # AI picks the category (AI HAT+ / Hailo)
+
+v1 AI uses the YOLOv8 model that ships with the AI HAT+. It already knows ~80
+everyday objects (bottle, cup, banana, apple...). We map those to bins below.
+Anything it doesn't recognise goes to garbage, because a wrong item in
+recycling can contaminate the whole load. Later we swap in a custom model
+trained on the photos from 07_collect_data.py.
+"""
+import argparse
+import os
+import time
+from collections import Counter
+
+import numpy as np
+from picamera2 import Picamera2
+
+from bin_hw import Bus, Chute, Lid, load_positions
+
+# ---- tune these ----------------------------------------------------------
+PIXEL_CHANGE = 30        # a pixel counts as "changed" if it differs by this much (0-255)
+ITEM_AREA = 0.02         # item present if this fraction of the view changed (2%)
+SETTLE_SECONDS = 0.8     # item must sit still this long before we classify
+DROP_SECONDS = 1.2       # how long the chute stays open
+MIN_SCORE = 0.40         # ignore AI guesses below this confidence
+DEFAULT_BIN = "garbage"
+
+# COCO object -> bin. Edit freely, these are Toronto-style rules of thumb.
+COCO_TO_BIN = {
+    "bottle": "recycling", "cup": "recycling", "wine glass": "garbage",
+    "book": "recycling",
+    "banana": "compost", "apple": "compost", "orange": "compost",
+    "broccoli": "compost", "carrot": "compost", "sandwich": "compost",
+    "pizza": "compost", "donut": "compost", "cake": "compost", "hot dog": "compost",
+    "fork": "garbage", "knife": "garbage", "spoon": "garbage",
+    "toothbrush": "garbage", "scissors": "garbage",
+}
+
+COCO = """person bicycle car motorcycle airplane bus train truck boat traffic_light fire_hydrant stop_sign
+parking_meter bench bird cat dog horse sheep cow elephant bear zebra giraffe backpack umbrella handbag tie
+suitcase frisbee skis snowboard sports_ball kite baseball_bat baseball_glove skateboard surfboard tennis_racket
+bottle wine_glass cup fork knife spoon bowl banana apple sandwich orange broccoli carrot hot_dog pizza donut
+cake chair couch potted_plant bed dining_table toilet tv laptop mouse remote keyboard cell_phone microwave oven
+toaster sink refrigerator book clock vase scissors teddy_bear hair_drier toothbrush""".split()
+COCO = [c.replace("_", " ") for c in COCO]
+HEF = "/usr/share/hailo-models/yolov8s_h8l.hef"
+# ---------------------------------------------------------------------------
+
+
+def gray_small(frame):
+    """Shrink + grayscale a frame so comparing them is fast."""
+    g = frame[..., :3].mean(axis=2)
+    return g[::8, ::8].astype(np.float32)
+
+
+def capture_reference(cam, n=10):
+    frames = [gray_small(cam.capture_array("lores")) for _ in range(n)]
+    return np.mean(frames, axis=0)
+
+
+def wait_for_item(cam, reference):
+    print("\nWaiting for an item on the chute...")
+    still_since = None
+    prev = None
+    while True:
+        g = gray_small(cam.capture_array("lores"))
+        changed = (np.abs(g - reference) > PIXEL_CHANGE).mean()
+        moving = prev is not None and (np.abs(g - prev) > PIXEL_CHANGE).mean() > ITEM_AREA / 2
+        prev = g
+        if changed > ITEM_AREA and not moving:
+            still_since = still_since or time.time()
+            if time.time() - still_since >= SETTLE_SECONDS:
+                return
+        else:
+            still_since = None
+            if changed < ITEM_AREA / 4:
+                reference = 0.95 * reference + 0.05 * g   # follow slow lighting changes
+
+
+def make_ai_classifier():
+    from picamera2.devices import Hailo
+
+    hailo = Hailo(HEF)
+
+    def classify(cam):
+        votes = Counter()
+        best = {}
+        for _ in range(5):
+            frame = cam.capture_array("lores")
+            outputs = hailo.run(frame)
+            for class_id, dets in enumerate(outputs):
+                for det in dets:
+                    score = float(det[4])
+                    if score >= MIN_SCORE:
+                        name = COCO[class_id]
+                        votes[name] += score
+                        best[name] = max(best.get(name, 0), score)
+        if not votes:
+            return DEFAULT_BIN, "nothing recognised"
+        name, _ = votes.most_common(1)[0]
+        return COCO_TO_BIN.get(name, DEFAULT_BIN), f"{name} ({best[name]:.0%})"
+
+    return hailo, classify
+
+
+def manual_classifier(bins):
+    keys = {b[0]: b for b in bins}
+
+    def classify(cam):
+        while True:
+            k = input(f"What is it? {'/'.join(keys)} > ").strip().lower()[:1]
+            if k in keys:
+                return keys[k], "typed by hand"
+
+    return classify
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--manual", action="store_true", help="type the category instead of using AI")
+    args = ap.parse_args()
+
+    pos = load_positions()
+    bins = [b for b in pos["lid"] if b != "home"]
+    os.makedirs("logs", exist_ok=True)
+
+    with Bus() as bus, Picamera2() as cam:
+        lores_size = (640, 640)
+        hailo = None
+        if args.manual:
+            classify = manual_classifier(bins)
+        else:
+            try:
+                hailo, classify = make_ai_classifier()
+                h, w, _ = hailo.get_input_shape()
+                lores_size = (w, h)
+            except Exception as e:
+                raise SystemExit(f"AI HAT not ready ({e}). Run `hailortcli fw-control identify`, or use --manual.")
+
+        cam.configure(cam.create_still_configuration(
+            main={"size": (1280, 960)}, lores={"size": lores_size, "format": "RGB888"}))
+        cam.start()
+        time.sleep(2)
+
+        lid = Lid(bus, pos)
+        chute = Chute(bus, pos)
+        chute.close()
+        lid.go("home")
+        reference = capture_reference(cam)
+
+        try:
+            while True:
+                wait_for_item(cam, reference)
+                stamp = int(time.time())
+                cam.capture_file(f"logs/{stamp}.jpg")     # keep every item for training + B-roll
+                target, why = classify(cam)
+                if target not in pos["lid"]:
+                    print(f"  '{target}' has no taught position, using {DEFAULT_BIN}")
+                    target = DEFAULT_BIN
+                print(f"  -> {target}   [{why}]")
+
+                lid.go(target)
+                chute.open()
+                time.sleep(DROP_SECONDS)
+                chute.close()
+                lid.go("home")
+
+                time.sleep(0.5)
+                reference = capture_reference(cam)
+        except KeyboardInterrupt:
+            print("\nStopping. Parking the lid at home.")
+            chute.close()
+            lid.go("home")
+        finally:
+            if hailo:
+                hailo.close()
+
+
+if __name__ == "__main__":
+    main()
