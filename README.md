@@ -1,5 +1,7 @@
 # ai-bin
 
+<img src="docs/bin.jpg" alt="The bin's spinning lid with the Raspberry Pi, AI HAT, camera and servo board on top" width="420">
+
 A trash bin that sorts itself. Drop something on the chute, a camera and a little AI chip figure out if it's garbage, recycling or compost, and the lid spins over the right section and drops it in.
 
 I'm building it for a YouTube video (coming soon), mostly because sorting trash is kinda confusing and a lot of it ends up in the wrong bin.
