@@ -4,13 +4,13 @@ The item sits on the closed chute. The lid turns to the right slice, the chute
 opens, then the chute closes and the lid goes back home the same way it came.
 
     python sort_bin.py --manual     # you type the category (tests the mechanics)
-    python sort_bin.py              # AI picks the category (AI HAT+ / Hailo)
+    python sort_bin.py              # AI picks the category (custom trash model)
+    python sort_bin.py --stock      # use the stock 80-object model instead
 
-v1 AI uses the YOLOv8 model that ships with the AI HAT+. It already knows ~80
+The custom model (trash_ai.py) was trained on photos from this bin. The --stock AI uses the YOLOv8 model that ships with the AI HAT+. It already knows ~80
 everyday objects (bottle, cup, banana, apple...). We map those to bins below.
 Anything it doesn't recognise goes to garbage, because a wrong item in
-recycling can contaminate the whole load. Later we swap in a custom model
-trained on the photos from 07_collect_data.py.
+recycling can contaminate the whole load.
 """
 import argparse
 import os
@@ -28,7 +28,8 @@ PIXEL_CHANGE = 30        # a pixel counts as "changed" if it differs by this muc
 ITEM_AREA = 0.02         # item present if this fraction of the view changed (2%)
 SETTLE_SECONDS = 0.8     # item must sit still this long before we classify
 DROP_SECONDS = 1.2       # how long the chute stays open
-MIN_SCORE = 0.40         # ignore AI guesses below this confidence
+MIN_SCORE = 0.40         # stock model: ignore AI guesses below this confidence
+SURE_SCORE = 0.60        # custom model: less sure than this goes to garbage
 DEFAULT_BIN = "garbage"
 
 # COCO object -> bin. Edit freely, these are Toronto-style rules of thumb.
@@ -113,6 +114,22 @@ def make_ai_classifier():
     return hailo, classify
 
 
+def make_custom_classifier():
+    from trash_ai import CLASSES, TrashAI
+
+    ai = TrashAI()
+    print("Custom trash model running on:", ai.where)
+
+    def classify(cam):
+        scores = np.mean([ai.scores(cam.capture_array("lores")) for _ in range(5)], axis=0)
+        i = int(np.argmax(scores))
+        if scores[i] < SURE_SCORE:
+            return DEFAULT_BIN, f"not sure, best guess was {CLASSES[i]} ({scores[i]:.0%})"
+        return CLASSES[i], f"{scores[i]:.0%} sure"
+
+    return ai, classify
+
+
 def manual_classifier(bins):
     keys = {b[0]: b for b in bins}
 
@@ -128,6 +145,7 @@ def manual_classifier(bins):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--manual", action="store_true", help="type the category instead of using AI")
+    ap.add_argument("--stock", action="store_true", help="use the stock 80-object model")
     args = ap.parse_args()
 
     pos = load_positions()
@@ -140,9 +158,9 @@ def main():
             classify = manual_classifier(bins)
         else:
             try:
-                hailo, classify = make_ai_classifier()
+                hailo, classify = make_ai_classifier() if args.stock else make_custom_classifier()
             except Exception as e:
-                raise SystemExit(f"AI HAT not ready ({e}). Run `hailortcli fw-control identify`, or use --manual.")
+                raise SystemExit(f"AI not ready ({e}). Run `hailortcli fw-control identify`, or use --manual.")
 
         camera.start(cam, ai_stream=True)   # full view + autofocus, same as 09
 
