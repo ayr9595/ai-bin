@@ -20,6 +20,7 @@ from collections import Counter
 import numpy as np
 from picamera2 import Picamera2
 
+import camera
 from bin_hw import Bus, Chute, Lid, load_positions
 
 # ---- tune these ----------------------------------------------------------
@@ -91,7 +92,7 @@ def make_ai_classifier():
         votes = Counter()
         best = {}
         for _ in range(5):
-            frame = cam.capture_array("lores")
+            frame = camera.to_square(cam.capture_array("lores"))
             outputs = hailo.run(frame)
             for class_id, dets in enumerate(outputs):
                 for det in dets:
@@ -100,10 +101,14 @@ def make_ai_classifier():
                         name = COCO[class_id]
                         votes[name] += score
                         best[name] = max(best.get(name, 0), score)
-        if not votes:
-            return DEFAULT_BIN, "nothing recognised"
-        name, _ = votes.most_common(1)[0]
-        return COCO_TO_BIN.get(name, DEFAULT_BIN), f"{name} ({best[name]:.0%})"
+        # Only trash items get a vote. Things like "person" (a hand, or a big close-up
+        # apple) or "dining table" are ignored, so they can't outvote a real item.
+        known = Counter({n: v for n, v in votes.items() if n in COCO_TO_BIN})
+        if not known:
+            seen = ", ".join(votes) or "nothing"
+            return DEFAULT_BIN, f"no trash item recognised (saw: {seen})"
+        name, _ = known.most_common(1)[0]
+        return COCO_TO_BIN[name], f"{name} ({best[name]:.0%})"
 
     return hailo, classify
 
@@ -130,27 +135,23 @@ def main():
     os.makedirs("logs", exist_ok=True)
 
     with Bus() as bus, Picamera2() as cam:
-        lores_size = (640, 640)
         hailo = None
         if args.manual:
             classify = manual_classifier(bins)
         else:
             try:
                 hailo, classify = make_ai_classifier()
-                h, w, _ = hailo.get_input_shape()
-                lores_size = (w, h)
             except Exception as e:
                 raise SystemExit(f"AI HAT not ready ({e}). Run `hailortcli fw-control identify`, or use --manual.")
 
-        cam.configure(cam.create_still_configuration(
-            main={"size": (1280, 960)}, lores={"size": lores_size, "format": "RGB888"}))
-        cam.start()
-        time.sleep(2)
+        camera.start(cam, ai_stream=True)   # full view + autofocus, same as 09
 
         lid = Lid(bus, pos)
         chute = Chute(bus, pos)
         chute.close()
         lid.go("home")
+        print("Keep the chute EMPTY for a few seconds...")
+        camera.lock_colours(cam, ask=False)
         reference = capture_reference(cam)
 
         try:
