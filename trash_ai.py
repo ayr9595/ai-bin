@@ -103,7 +103,7 @@ class ObjectModel:
         return first - second
 
     def vote(self, frame, box):
-        """Log scores for the 3 bins, plus the object name it looks most like."""
+        """Log scores for the 3 bins, plus how well each object name fits."""
         picture = zoom.zoom(frame, box, ZOOM_SIZE) if box is not None else frame
         votes, names, seen = self.look(picture, "fast")
         memory = self.remember(seen)
@@ -112,7 +112,11 @@ class ObjectModel:
             big_votes, big_names, _ = self.look(picture, "big")
             total = 2 * (votes + BIG_VOTE * big_votes) / (1 + BIG_VOTE) + memory
             names = names + BIG_VOTE * big_names
-        return total, str(self.head["words"][int(np.argmax(names))])
+        return total, names
+
+    def best_name(self, names, bin_number):
+        """The best fitting object name out of the ones that belong in this bin."""
+        return str(self.head["words"][int(np.argmax(names * (self.head["word_bin"] == bin_number)))])
 
 
 class TrashAI:
@@ -154,17 +158,18 @@ class TrashAI:
     def scores(self, frame):
         """Return the three scores (they add up to 1) for one camera frame.
 
-        Bigger frames are better, because it zooms in. self.looks_like is then the object
-        name the photo matches best.
+        Bigger frames are better, because it zooms in. self.looks_like is then the best
+        matching object name in the bin it picked.
         """
         small = shrink(frame)
         own = self.small_scores(small)
         if not self.objects:
             return own
         box = self.finder.find(frame) if self.finder else None
-        votes, self.looks_like = self.objects.vote(frame, box)
+        votes, names = self.objects.vote(frame, box)
         votes = votes + SMALL_MODEL_VOTE * np.log(own + 1e-4)
         votes[CLASSES.index("recycling")] -= RECYCLING_PENALTY
+        self.looks_like = self.objects.best_name(names, int(np.argmax(votes)))
         return np.exp(log_softmax(votes))
 
     def close(self):
