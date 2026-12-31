@@ -22,12 +22,14 @@ try:
         camera.lock_colours(cam)
         while input("\nPut an item on, press Enter (q to quit): ").strip().lower() != "q":
             start = time.time()
-            scores = np.mean([ai.scores(cam.capture_array("lores")) for _ in range(5)], axis=0)
+            scores = np.mean([ai.scores(cam.capture_array("lores")) for _ in range(2)], axis=0)
             took = time.time() - start
             for i in np.argsort(-scores):
                 print(f"  {CLASSES[i]:10s} {scores[i]:4.0%} {'#' * int(scores[i] * 30)}")
             best = CLASSES[int(np.argmax(scores))]
             cam.capture_file(f"test_photos/{int(time.time() * 1000)}_{best}.jpg")
+            if ai.looks_like:
+                print(f"  looks like: {ai.looks_like}")
             print(f"  -> {best}  ({took:.1f}s)")
 finally:
     ai.close()

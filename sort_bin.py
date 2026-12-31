@@ -29,7 +29,7 @@ ITEM_AREA = 0.02         # item present if this fraction of the view changed (2%
 SETTLE_SECONDS = 0.8     # item must sit still this long before we classify
 DROP_SECONDS = 1.2       # how long the chute stays open
 MIN_SCORE = 0.40         # stock model: ignore AI guesses below this confidence
-SURE_SCORE = 0.60        # custom model: less sure than this goes to garbage
+SURE_SCORE = 0.45        # custom model: less sure than this goes to garbage
 DEFAULT_BIN = "garbage"
 
 # COCO object -> bin. Edit freely, these are Toronto-style rules of thumb.
@@ -121,11 +121,12 @@ def make_custom_classifier():
     print("Custom trash model running on:", ai.where)
 
     def classify(cam):
-        scores = np.mean([ai.scores(cam.capture_array("lores")) for _ in range(5)], axis=0)
+        scores = np.mean([ai.scores(cam.capture_array("lores")) for _ in range(2)], axis=0)
         i = int(np.argmax(scores))
+        looks = f", looks like {ai.looks_like}" if ai.looks_like else ""
         if scores[i] < SURE_SCORE:
-            return DEFAULT_BIN, f"not sure, best guess was {CLASSES[i]} ({scores[i]:.0%})"
-        return CLASSES[i], f"{scores[i]:.0%} sure"
+            return DEFAULT_BIN, f"not sure, best guess was {CLASSES[i]} ({scores[i]:.0%}{looks})"
+        return CLASSES[i], f"{scores[i]:.0%} sure{looks}"
 
     return ai, classify
 

@@ -12,7 +12,7 @@ I'm building it for a YouTube video (coming soon), mostly because sorting trash 
 
 1. You put an item on the **chute**, a flap on top of the bin.
 2. The **camera** notices something landed and waits for it to sit still.
-3. The **AI HAT** on the Raspberry Pi looks at the photo and guesses garbage, recycling or compost.
+3. Three AIs on the Raspberry Pi look at the photo and vote for garbage, recycling or compost. Two already know everyday objects by name, and one was trained only on trash and runs on the **AI HAT**.
 4. Anything it isn't sure about goes to garbage, because one wrong item can mess up a whole recycling load.
 5. The **lid** (the whole spinning top) turns over that section, the chute opens, the item drops, and the lid goes back home.
 
@@ -45,14 +45,14 @@ The bin itself is round and split into 3 pizza-slice sections. The Pi, camera an
 | File | What it does |
 |---|---|
 | `sort_bin.py` | the main program: wait for an item, classify it, sort it |
-| `trash_ai.py` | the custom trash model: garbage, recycling or compost |
+| `trash_ai.py` | the three AIs and how their votes add up |
 | `bin_hw.py` | servo control, with safety limits so the lid can't wind up its own cables |
 | `camera.py` | camera setup (autofocus, full view, colours locked on the empty chute) |
 | `01`–`05` | servo setup: find, set IDs, home the lid, teach slice positions, test moves |
 | `06`–`09` | camera and AI tests, plus `07` for collecting training photos |
 | `10_test_my_ai.py` | try the custom model without moving the servos |
 
-It runs on Raspberry Pi OS with the `hailo-all` package for the AI HAT and [`ftservo-python-sdk`](https://github.com/ftservo/FTServo_Python) for the servos.
+It runs on Raspberry Pi OS with the `hailo-all` package for the AI HAT and [`ftservo-python-sdk`](https://github.com/ftservo/FTServo_Python) for the servos. The object models need `onnxruntime`, and come from [OpenCLIP](https://github.com/mlfoundations/open_clip) (MIT license, trained on LAION-400M).
 
 ## Training photos
 
