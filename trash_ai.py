@@ -29,11 +29,13 @@ HEF = os.path.join(MODELS, "trash.hef")
 ONNX = os.path.join(MODELS, "trash.onnx")
 CLASSES = ["compost", "garbage", "recycling"]   # alphabetical, same order as training
 SIZE = 224                   # picture size for the small custom model
-LOOK_SIZE = 384              # picture size for the object model
+LOOK_SIZE = 512              # picture size for the object model
+LOOK_TWICE = True            # False = only look at the zoom: twice as fast, a bit less accurate
+TAUGHT_VOTE = 0.5            # 0 = only trust the object names, 1 = only trust the extra trained layer
 SMALL_MODEL_VOTE = 0.15      # how much the small custom model counts
 MEMORY_VOTE = 30             # how much a photo it remembers counts, 0 = off
 MEMORY_MATCH = 0.85          # how alike (0 to 1) two photos have to be before memory counts
-RECYCLING_PENALTY = 0.5      # higher = fewer things go in recycling, 0 = off
+RECYCLING_PENALTY = 0.75     # higher = fewer things go in recycling, 0 = off
 
 
 def shrink(frame):
@@ -63,7 +65,8 @@ class ObjectModel:
         match = 110 * h["text"] @ seen
         names = np.array([np.logaddexp.reduce(match[h["word_bin"] == b]) for b in range(3)])
         taught = h[view + "_w"] @ (seen - h[view + "_mean"]) + h[view + "_b"]
-        votes = log_softmax(log_softmax(names) + taught)
+        names = log_softmax(names)
+        votes = TAUGHT_VOTE * log_softmax(names + taught) + (1 - TAUGHT_VOTE) * names
         if view == "zoom":
             votes = votes + self.remember(seen)
         return votes, np.exp(log_softmax(match))
@@ -77,12 +80,17 @@ class ObjectModel:
 
     def vote(self, frame, box):
         """Log scores for the 3 bins, plus the object name it looks most like."""
+        if box is not None:
+            total, names = self.look(zoom.zoom(frame, box, LOOK_SIZE), "zoom")
+            if not LOOK_TWICE:
+                return 2 * total, str(self.head["words"][int(np.argmax(names))])
         whole = np.array(Image.fromarray(np.ascontiguousarray(frame[:, :, :3])).resize(
             (LOOK_SIZE, LOOK_SIZE), Image.BOX if frame.shape[0] > LOOK_SIZE else Image.BICUBIC))
-        total, names = self.look(whole, "whole")
-        if box is not None:
-            zoomed, names = self.look(zoom.zoom(frame, box, LOOK_SIZE), "zoom")
-            total = total + zoomed
+        overview, whole_names = self.look(whole, "whole")
+        if box is None:
+            total, names = overview, whole_names
+        else:
+            total = total + overview
         return total, str(self.head["words"][int(np.argmax(names))])
 
 
