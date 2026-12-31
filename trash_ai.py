@@ -31,7 +31,7 @@ CLASSES = ["compost", "garbage", "recycling"]   # alphabetical, same order as tr
 SIZE = 224                   # picture size for the small custom model
 LOOK_SIZE = 512              # picture size for the object model
 LOOK_TWICE = True            # False = only look at the zoom: twice as fast, a bit less accurate
-TAUGHT_VOTE = 0.5            # 0 = only trust the object names, 1 = only trust the extra trained layer
+TAUGHT_VOTE = 0.6            # 0 = only trust the object names, 1 = only trust the extra trained layer
 SMALL_MODEL_VOTE = 0.15      # how much the small custom model counts
 MEMORY_VOTE = 30             # how much a photo it remembers counts, 0 = off
 MEMORY_MATCH = 0.85          # how alike (0 to 1) two photos have to be before memory counts
