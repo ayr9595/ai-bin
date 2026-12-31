@@ -30,7 +30,8 @@ ONNX = os.path.join(MODELS, "trash.onnx")
 CLASSES = ["compost", "garbage", "recycling"]   # alphabetical, same order as training
 SIZE = 224                   # picture size for the small custom model
 LOOK_SIZE = 512              # picture size for the object model
-LOOK_TWICE = True            # False = only look at the zoom: twice as fast, a bit less accurate
+LOOK_TWICE = True            # False = only ever look at the zoom: faster, a bit less accurate
+SURE_ENOUGH = 6              # skip the second look when the first is this sure, higher = looks twice more often
 TAUGHT_VOTE = 0.6            # 0 = only trust the object names, 1 = only trust the extra trained layer
 SMALL_MODEL_VOTE = 0.15      # how much the small custom model counts
 MEMORY_VOTE = 30             # how much a photo it remembers counts, 0 = off
@@ -78,11 +79,18 @@ class ObjectModel:
         sure = np.clip((best.max() - MEMORY_MATCH) / (1 - MEMORY_MATCH), 0, 1)
         return MEMORY_VOTE * sure * (best - best.max())
 
+    def lead(self, votes):
+        """How far ahead the best bin is of the second best."""
+        votes = votes.copy()
+        votes[CLASSES.index("recycling")] -= RECYCLING_PENALTY
+        second, first = np.sort(votes)[-2:]
+        return first - second
+
     def vote(self, frame, box):
         """Log scores for the 3 bins, plus the object name it looks most like."""
         if box is not None:
             total, names = self.look(zoom.zoom(frame, box, LOOK_SIZE), "zoom")
-            if not LOOK_TWICE:
+            if not LOOK_TWICE or self.lead(2 * total) > SURE_ENOUGH:
                 return 2 * total, str(self.head["words"][int(np.argmax(names))])
         whole = np.array(Image.fromarray(np.ascontiguousarray(frame[:, :, :3])).resize(
             (LOOK_SIZE, LOOK_SIZE), Image.BOX if frame.shape[0] > LOOK_SIZE else Image.BICUBIC))
