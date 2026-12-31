@@ -121,7 +121,7 @@ def make_custom_classifier():
     print("Custom trash model running on:", ai.where)
 
     def classify(cam):
-        scores = np.mean([ai.scores(cam.capture_array("lores")) for _ in range(2)], axis=0)
+        scores = ai.scores(cam.capture_array("main"))
         i = int(np.argmax(scores))
         looks = f", looks like {ai.looks_like}" if ai.looks_like else ""
         if scores[i] < SURE_SCORE:
@@ -172,6 +172,9 @@ def main():
         print("Keep the chute EMPTY for a few seconds...")
         camera.lock_colours(cam, ask=False)
         reference = capture_reference(cam)
+        zooms = hasattr(hailo, "set_empty")      # the custom AI zooms in using an empty-chute photo
+        if zooms:
+            hailo.set_empty(cam.capture_array("main"))
 
         try:
             while True:
@@ -192,6 +195,8 @@ def main():
 
                 time.sleep(0.5)
                 reference = capture_reference(cam)
+                if zooms:
+                    hailo.set_empty(cam.capture_array("main"))
         except KeyboardInterrupt:
             print("\nStopping. Parking the lid at home.")
             chute.close()

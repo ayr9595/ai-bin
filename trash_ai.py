@@ -1,12 +1,15 @@
 """The bin's AI: looks at a photo of the chute and says garbage, recycling or compost.
 
-Three AIs vote:
-  1 and 2. Two "object" models (OpenCLIP, trained by other people on 400 million captioned
-           photos). They compare the photo to a list of about 150 object names, like "a pencil"
-           or "an apple core", and each name belongs to a bin. They also got a small extra
-           layer trained on photos from this bin's own camera. They run on the Pi's processor.
-  3.       The small custom model, trained only on trash photos. It runs on the AI HAT if
-           it can. Its vote counts for less, because it calls too many things recycling.
+How it decides:
+  1. It compares the photo to a photo of the empty chute to find the item, and zooms in on it
+     (zoom.py). Small pieces are too blurry otherwise.
+  2. The "object" model looks at the zoomed photo and at the whole chute. It's SigLIP, made by
+     Google from billions of captioned photos. It matches what it sees to a list of about 520
+     object names, like "a pencil" or "an apple core", and each name belongs to a bin. It also got
+     a small extra layer trained on photos from this bin and thousands of made-up ones (real trash
+     photos pasted onto the chute). It runs on the Pi's processor.
+  3. The small custom model, trained only on trash photos, runs on the AI HAT if it can. Its vote
+     counts for less, because it calls too many things recycling.
 
 Recycling also has to win by a bit (RECYCLING_PENALTY), since one wrong thing in the
 recycling can ruin the good stuff.
@@ -16,19 +19,22 @@ import os
 import numpy as np
 from PIL import Image
 
+import zoom
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(HERE, "models")
 HEF = os.path.join(MODELS, "trash.hef")
 ONNX = os.path.join(MODELS, "trash.onnx")
 CLASSES = ["compost", "garbage", "recycling"]   # alphabetical, same order as training
-SIZE = 224
+SIZE = 224                   # picture size for the small custom model
+LOOK_SIZE = 384              # picture size for the object model
 SMALL_MODEL_VOTE = 0.15      # how much the small custom model counts
 RECYCLING_PENALTY = 0.5      # higher = fewer things go in recycling, 0 = off
 
 
 def shrink(frame):
     """Squash the whole 16:9 camera view into the 224x224 square the models expect."""
-    return np.array(Image.fromarray(frame[:, :, :3]).resize((SIZE, SIZE), Image.BICUBIC))
+    return np.array(Image.fromarray(np.ascontiguousarray(frame[:, :, :3])).resize((SIZE, SIZE), Image.BICUBIC))
 
 
 def log_softmax(z):
@@ -36,35 +42,39 @@ def log_softmax(z):
     return z - np.log(np.exp(z).sum())
 
 
-class ObjectModels:
-    """The two models that know everyday objects by name."""
+class ObjectModel:
+    """The model that knows everyday objects by name."""
 
     def __init__(self):
         import onnxruntime
         self.head = dict(np.load(os.path.join(MODELS, "see_head.npz")))
-        self.nets = {k: onnxruntime.InferenceSession(os.path.join(MODELS, f"see_{k}.onnx"),
-                                                     providers=["CPUExecutionProvider"])
-                     for k in ("b32", "b16")}
+        self.net = onnxruntime.InferenceSession(os.path.join(MODELS, "see_siglip.onnx"),
+                                                providers=["CPUExecutionProvider"])
 
-    def vote(self, small):
-        """Return log scores for the 3 bins, plus the object name it looks most like."""
+    def look(self, picture, view):
+        """Log scores for the 3 bins from one square picture, plus how well each name fits."""
         h = self.head
-        image = small.astype(np.float32).transpose(2, 0, 1)[None] / 255
-        total, looks = np.zeros(3), 0
-        for k, net in self.nets.items():
-            seen = net.run(None, {"image": image})[0][0]
-            match = 50 * h[k + "_text"] @ seen                      # how well each name fits
-            names = np.array([np.logaddexp.reduce(match[h["word_bin"] == b]) for b in range(3)])
-            names = log_softmax(names)
-            taught = log_softmax(names + h[k + "_w"] @ ((seen - h[k + "_mean"]) * 10) + h[k + "_b"])
-            total += (names + taught) / 4
-            looks = looks + np.exp(log_softmax(match))
-        return total, str(h["words"][int(np.argmax(looks))])
+        image = picture.astype(np.float32).transpose(2, 0, 1)[None] / 255
+        seen = self.net.run(None, {"image": image})[0][0]
+        match = 110 * h["text"] @ seen
+        names = np.array([np.logaddexp.reduce(match[h["word_bin"] == b]) for b in range(3)])
+        taught = h[view + "_w"] @ (seen - h[view + "_mean"]) + h[view + "_b"]
+        return log_softmax(log_softmax(names) + taught), np.exp(log_softmax(match))
+
+    def vote(self, frame, box):
+        """Log scores for the 3 bins, plus the object name it looks most like."""
+        whole = np.array(Image.fromarray(np.ascontiguousarray(frame[:, :, :3])).resize(
+            (LOOK_SIZE, LOOK_SIZE), Image.BOX if frame.shape[0] > LOOK_SIZE else Image.BICUBIC))
+        total, names = self.look(whole, "whole")
+        if box is not None:
+            zoomed, names = self.look(zoom.zoom(frame, box, LOOK_SIZE), "zoom")
+            total = total + zoomed
+        return total, str(self.head["words"][int(np.argmax(names))])
 
 
 class TrashAI:
     def __init__(self):
-        self.hailo = self.net = self.objects = None
+        self.hailo = self.net = self.objects = self.finder = None
         self.looks_like = ""
         if os.path.exists(HEF):
             try:
@@ -78,11 +88,15 @@ class TrashAI:
             self.net = cv2.dnn.readNetFromONNX(ONNX)
             self.where = "Pi processor"
         try:
-            self.objects = ObjectModels()
-            self.where += " + object models"
+            self.objects = ObjectModel()
+            self.where += " + object model"
         except ImportError:
-            print("The object models are OFF, so expect worse guesses. To turn them on:")
+            print("The object model is OFF, so expect worse guesses. To turn it on:")
             print("  pip install onnxruntime --break-system-packages")
+
+    def set_empty(self, frame):
+        """Show it the empty chute once, so it can tell where the item is and zoom in on it."""
+        self.finder = zoom.ItemFinder(frame)
 
     def small_scores(self, small):
         """The small custom model's three scores (they add up to 1)."""
@@ -97,13 +111,15 @@ class TrashAI:
     def scores(self, frame):
         """Return the three scores (they add up to 1) for one camera frame.
 
-        self.looks_like is then the object name the photo matches best.
+        Bigger frames are better, because it zooms in. self.looks_like is then the object
+        name the photo matches best.
         """
         small = shrink(frame)
         own = self.small_scores(small)
         if not self.objects:
             return own
-        votes, self.looks_like = self.objects.vote(small)
+        box = self.finder.find(frame) if self.finder else None
+        votes, self.looks_like = self.objects.vote(frame, box)
         votes = votes + SMALL_MODEL_VOTE * np.log(own + 1e-4)
         votes[CLASSES.index("recycling")] -= RECYCLING_PENALTY
         return np.exp(log_softmax(votes))
