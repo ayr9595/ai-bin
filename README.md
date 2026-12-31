@@ -1,12 +1,12 @@
 # ai-bin
 
-<img src="docs/bin.jpg" alt="The bin's spinning lid with the Raspberry Pi, AI HAT, camera and servo board on top" width="420">
+<img src="docs/bin.jpg" alt="The assembled bin: green 3D-printed lid with the camera arm, Raspberry Pi and AI HAT on top, sitting on the lazy susan bearing and the bottom part" width="420">
 
 A trash bin that sorts itself. Drop something on the chute, a camera and a little AI chip figure out if it's garbage, recycling or compost, and the lid spins over the right section and drops it in.
 
 I'm building it for a YouTube video (coming soon), mostly because sorting trash is kinda confusing and a lot of it ends up in the wrong bin.
 
-> 🚧 **Work in progress.** The AI can recognize some items and both servos work, but the bin doesn't sort on its own yet.
+> 🚧 **Work in progress.** The bin is fully built and its AI runs on the AI HAT, but the AI still gets things wrong and the bin doesn't sort on its own yet.
 
 ## How it works
 
@@ -23,10 +23,11 @@ The bin itself is round and split into 3 pizza-slice sections. The Pi, camera an
 - [x] Lid and chute servos set up and tested
 - [x] Camera mounted and aimed at the chute
 - [x] AI recognizes stuff on the chute (an apple at 78%)
-- [x] Print and assemble the bottom part
-- [ ] Sort an item end to end
+- [x] Print and assemble the bottom part (the whole bin is built now, see photo)
 - [x] Train a first custom model on photos from the bin's own camera (the stock one only knows about 80 everyday things and once called an apple a person)
-- [ ] Make it better at trash it hasn't seen before
+- [x] Add two object models that know everyday items by name, so they can vote alongside the trash model
+- [ ] Test the new AI on the real bin and tune it until it gets things right
+- [ ] Sort an item end to end
 
 ## Parts
 
