@@ -22,10 +22,11 @@ from picamera2 import Picamera2
 
 import camera
 from bin_hw import Bus, Chute, Lid, load_positions
+from zoom import ItemFinder
 
 # ---- tune these ----------------------------------------------------------
-PIXEL_CHANGE = 30        # a pixel counts as "changed" if it differs by this much (0-255)
-ITEM_AREA = 0.02         # item present if this fraction of the view changed (2%)
+PIXEL_CHANGE = 30        # a pixel counts as "moving" if it differs by this much (0-255)
+MOVING_AREA = 0.01       # something is moving if this fraction of the view changed (1%)
 SETTLE_SECONDS = 0.8     # item must sit still this long before we classify
 DROP_SECONDS = 1.2       # how long the chute stays open
 MIN_SCORE = 0.40         # stock model: ignore AI guesses below this confidence
@@ -60,28 +61,27 @@ def gray_small(frame):
     return g[::8, ::8].astype(np.float32)
 
 
-def capture_reference(cam, n=10):
-    frames = [gray_small(cam.capture_array("lores")) for _ in range(n)]
-    return np.mean(frames, axis=0)
+def look_at_empty(cam, n=10):
+    """Remember what the empty chute looks like, so anything new on it stands out."""
+    frames = [cam.capture_array("lores")[:, :, :3] for _ in range(n)]
+    return ItemFinder(np.mean(frames, axis=0).astype(np.uint8))
 
 
-def wait_for_item(cam, reference):
+def wait_for_item(cam, finder):
     print("\nWaiting for an item on the chute...")
     still_since = None
     prev = None
     while True:
-        g = gray_small(cam.capture_array("lores"))
-        changed = (np.abs(g - reference) > PIXEL_CHANGE).mean()
-        moving = prev is not None and (np.abs(g - prev) > PIXEL_CHANGE).mean() > ITEM_AREA / 2
+        frame = cam.capture_array("lores")
+        g = gray_small(frame)
+        moving = prev is not None and (np.abs(g - prev) > PIXEL_CHANGE).mean() > MOVING_AREA
         prev = g
-        if changed > ITEM_AREA and not moving:
+        if not moving and finder.find(frame):
             still_since = still_since or time.time()
             if time.time() - still_since >= SETTLE_SECONDS:
                 return
         else:
             still_since = None
-            if changed < ITEM_AREA / 4:
-                reference = 0.95 * reference + 0.05 * g   # follow slow lighting changes
 
 
 def make_ai_classifier():
@@ -171,14 +171,14 @@ def main():
         lid.go("home")
         print("Keep the chute EMPTY for a few seconds...")
         camera.lock_colours(cam, ask=False)
-        reference = capture_reference(cam)
+        finder = look_at_empty(cam)
         zooms = hasattr(hailo, "set_empty")      # the custom AI zooms in using an empty-chute photo
         if zooms:
             hailo.set_empty(cam.capture_array("main"))
 
         try:
             while True:
-                wait_for_item(cam, reference)
+                wait_for_item(cam, finder)
                 stamp = int(time.time())
                 cam.capture_file(f"logs/{stamp}.jpg")     # keep every item for training + B-roll
                 target, why = classify(cam)
@@ -194,7 +194,7 @@ def main():
                 lid.go("home")
 
                 time.sleep(0.5)
-                reference = capture_reference(cam)
+                finder = look_at_empty(cam)
                 if zooms:
                     hailo.set_empty(cam.capture_array("main"))
         except KeyboardInterrupt:
