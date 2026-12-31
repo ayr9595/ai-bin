@@ -8,6 +8,8 @@ How it decides:
      object names, like "a pencil" or "an apple core", and each name belongs to a bin. It also got
      a small extra layer trained on photos from this bin and thousands of made-up ones (real trash
      photos pasted onto the chute). It runs on the Pi's processor.
+     It also remembers the photos this bin was trained on. If the item looks almost the same as
+     one of them, that photo's bin gets extra votes.
   3. The small custom model, trained only on trash photos, runs on the AI HAT if it can. Its vote
      counts for less, because it calls too many things recycling.
 
@@ -29,6 +31,8 @@ CLASSES = ["compost", "garbage", "recycling"]   # alphabetical, same order as tr
 SIZE = 224                   # picture size for the small custom model
 LOOK_SIZE = 384              # picture size for the object model
 SMALL_MODEL_VOTE = 0.15      # how much the small custom model counts
+MEMORY_VOTE = 30             # how much a photo it remembers counts, 0 = off
+MEMORY_MATCH = 0.85          # how alike (0 to 1) two photos have to be before memory counts
 RECYCLING_PENALTY = 0.5      # higher = fewer things go in recycling, 0 = off
 
 
@@ -59,7 +63,17 @@ class ObjectModel:
         match = 110 * h["text"] @ seen
         names = np.array([np.logaddexp.reduce(match[h["word_bin"] == b]) for b in range(3)])
         taught = h[view + "_w"] @ (seen - h[view + "_mean"]) + h[view + "_b"]
-        return log_softmax(log_softmax(names) + taught), np.exp(log_softmax(match))
+        votes = log_softmax(log_softmax(names) + taught)
+        if view == "zoom":
+            votes = votes + self.remember(seen)
+        return votes, np.exp(log_softmax(match))
+
+    def remember(self, seen):
+        """Extra votes if this item looks a lot like one it was already shown."""
+        alike = self.head["memory"].astype(np.float32) @ seen
+        best = np.array([alike[self.head["memory_bin"] == b].max() for b in range(3)])
+        sure = np.clip((best.max() - MEMORY_MATCH) / (1 - MEMORY_MATCH), 0, 1)
+        return MEMORY_VOTE * sure * (best - best.max())
 
     def vote(self, frame, box):
         """Log scores for the 3 bins, plus the object name it looks most like."""
