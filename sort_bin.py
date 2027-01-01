@@ -30,6 +30,7 @@ MOVING_AREA = 0.01       # something is moving if this fraction of the view chan
 SETTLE_SECONDS = 0.7     # item must be seen, sitting still, this long before we classify
 STEADY_SECONDS = 0.6     # after the lid gets home, wait this long before learning the empty chute
 REFRESH_SECONDS = 2.0    # while the chute stays empty, blend in a fresh look this often (slow light changes)
+QUIET_SECONDS = 4.0      # ...but only after nothing in view has moved for this long
 GIVE_UP_EMPTY = 3        # after this many "nothing there after all", re-learn the empty chute
 DROP_SECONDS = 1.2       # how long the chute stays open
 MIN_SCORE = 0.40         # stock model: ignore AI guesses below this confidence
@@ -96,10 +97,13 @@ def wait_for_item(cam, finder, refresh):
     every few seconds (refresh), so slow changes in the room light don't count.
     """
     print("\nWaiting for an item on the chute...")
-    still_since = anchor = None
-    last_refresh = time.time()
+    still_since = anchor = prev = None
+    last_refresh = quiet_since = time.time()
     while True:
         frame = cam.capture_array("lores")
+        if prev is not None and is_moving(prev, frame):
+            quiet_since = time.time()                      # a hand or something moved
+        prev = frame
         box = finder.find(frame)
         if box and anchor is not None and not is_moving(anchor, frame):
             if time.time() - still_since >= SETTLE_SECONDS:
@@ -108,9 +112,12 @@ def wait_for_item(cam, finder, refresh):
             still_since, anchor = time.time(), frame       # something new: start timing
         else:
             still_since = anchor = None
-            if time.time() - last_refresh > REFRESH_SECONDS:
+            # Only blend in a new look once nothing has moved for a while, so a hand
+            # placing something (like clear tape) never becomes part of "empty".
+            now = time.time()
+            if now - last_refresh > REFRESH_SECONDS and now - quiet_since > QUIET_SECONDS:
                 refresh(frame)
-                last_refresh = time.time()
+                last_refresh = now
 
 
 def make_ai_classifier():
