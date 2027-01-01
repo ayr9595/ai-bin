@@ -6,6 +6,7 @@ opens, then the chute closes and the lid goes back home the same way it came.
     python sort_bin.py --manual     # you type the category (tests the mechanics)
     python sort_bin.py              # AI picks the category (custom trash model)
     python sort_bin.py --stock      # use the stock 80-object model instead
+    python sort_bin.py --auto       # runs by itself with nobody at a computer (see autostart.sh)
 
 The custom model (trash_ai.py) was trained on photos from this bin. The --stock AI uses the YOLOv8 model that ships with the AI HAT+. It already knows ~80
 everyday objects (bottle, cup, banana, apple...). We map those to bins below.
@@ -14,6 +15,8 @@ recycling can contaminate the whole load.
 """
 import argparse
 import os
+import shutil
+import socket
 import time
 from collections import Counter
 
@@ -21,8 +24,8 @@ import numpy as np
 from picamera2 import Picamera2
 
 import camera
-from bin_hw import Bus, Chute, Lid, load_positions
-from zoom import ItemFinder
+from bin_hw import CHUTE_ID, LID_ID, Bus, Chute, Lid, load_positions
+from zoom import ItemFinder, grow, small
 
 # ---- tune these ----------------------------------------------------------
 PIXEL_CHANGE = 30        # a pixel counts as "moving" if it differs by this much (0-255)
@@ -36,6 +39,9 @@ DROP_SECONDS = 1.2       # how long the chute stays open
 MIN_SCORE = 0.40         # stock model: ignore AI guesses below this confidence
 SURE_SCORE = 0.45        # custom model: less sure than this goes to garbage
 DEFAULT_BIN = "garbage"
+LIGHT_CHANGE = 1.8       # room this many times brighter or darker than when the camera was locked: lock it again
+TOO_DARK = 12            # green plastic darker than this (0-255) means the lights are off, so wait
+FREE_SPACE = 2e9         # stop saving photos when the SD card has less than this many bytes left
 
 # COCO object -> bin. Edit freely, these are Toronto-style rules of thumb.
 COCO_TO_BIN = {
@@ -63,6 +69,57 @@ def gray_small(frame):
     """Shrink + grayscale a frame so comparing them is fast."""
     g = frame[..., :3].mean(axis=2)
     return g[::8, ::8].astype(np.float32)
+
+
+def alive():
+    """Tell auto start that the program isn't stuck. Without this for 3 minutes, it gets restarted."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(b"WATCHDOG=1", address.replace("@", "\0", 1) if address[0] == "@" else address)
+
+
+def wait_for_servos(pos):
+    """Auto start: wait until both servos answer, however long it takes to plug the 12V in.
+
+    Returns the open servo connection. It also waits if the lid isn't where it could have
+    parked itself, because going home from there could pull on the cables.
+    """
+    lid = Lid(None, pos)
+    said = None
+    while True:
+        alive()
+        problem, bus = "can't find the servo board, check its USB cable", None
+        try:
+            bus = Bus()
+            problem = "the servos don't answer, check the 12V plug"
+            if bus.ping(LID_ID) is not None and bus.ping(CHUTE_ID) is not None:
+                here = bus.position(LID_ID)
+                if lid.low <= here <= lid.high:
+                    bus.move(LID_ID, here, 300, wait=False)      # hold still right where it is
+                    bus.torque(LID_ID, True)
+                    return bus
+                problem = "the lid is turned too far, turn it back to garbage by hand"
+                bus.torque(LID_ID, False)
+        except (SystemExit, RuntimeError, OSError) as e:
+            if "already running" in str(e):
+                raise
+        if bus:
+            bus.close()
+        if problem != said:
+            print("Waiting:", problem)
+            said = problem
+        time.sleep(2)
+
+
+def save_photos(photos):
+    """Save photos as {path: frame}. A full SD card must never stop the sorting."""
+    try:
+        if shutil.disk_usage("logs").free > FREE_SPACE:
+            for path, frame in photos.items():
+                camera.save(frame, path)
+    except OSError as e:
+        print("  (couldn't save the photo:", e, ")")
 
 
 def is_moving(a, b):
@@ -98,23 +155,24 @@ def wait_for_item(cam, finder, refresh):
     """
     print("\nWaiting for an item on the chute...")
     still_since = anchor = prev = None
-    last_refresh = quiet_since = time.time()
+    last_refresh = quiet_since = time.monotonic()
     while True:
+        alive()
         frame = cam.capture_array("lores")
         if prev is not None and is_moving(prev, frame):
-            quiet_since = time.time()                      # a hand or something moved
+            quiet_since = time.monotonic()                      # a hand or something moved
         prev = frame
         box = finder.find(frame)
         if box and anchor is not None and not is_moving(anchor, frame):
-            if time.time() - still_since >= SETTLE_SECONDS:
+            if time.monotonic() - still_since >= SETTLE_SECONDS:
                 return
         elif box:
-            still_since, anchor = time.time(), frame       # something new: start timing
+            still_since, anchor = time.monotonic(), frame       # something new: start timing
         else:
             still_since = anchor = None
             # Only blend in a new look once nothing has moved for a while, so a hand
             # placing something (like clear tape) never becomes part of "empty".
-            now = time.time()
+            now = time.monotonic()
             if now - last_refresh > REFRESH_SECONDS and now - quiet_since > QUIET_SECONDS:
                 refresh(frame)
                 last_refresh = now
@@ -185,13 +243,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--manual", action="store_true", help="type the category instead of using AI")
     ap.add_argument("--stock", action="store_true", help="use the stock 80-object model")
+    ap.add_argument("--auto", action="store_true", help="started by autostart.sh, with nobody at a computer")
     args = ap.parse_args()
 
     pos = load_positions()
     bins = [b for b in pos["lid"] if b != "home"]
     os.makedirs("logs", exist_ok=True)
 
-    with Bus() as bus, Picamera2() as cam:
+    with (wait_for_servos(pos) if args.auto else Bus()) as bus, Picamera2() as cam:
         hailo = None
         if args.manual:
             classify = manual_classifier(bins)
@@ -206,10 +265,7 @@ def main():
         lid = Lid(bus, pos)
         chute = Chute(bus, pos)
         chute.close()
-        lid.go("home")
-        print("Keep the chute EMPTY and your hands away for a few seconds...")
-        camera.lock_colours(cam, ask=False)
-        camera.lock_focus_and_light(cam)
+        lid.go("home", *([300] if args.auto else []))     # slow, someone may be standing right there
         zooms = hasattr(hailo, "set_empty")      # the custom AI zooms in using an empty-chute photo
         state = {}
 
@@ -223,6 +279,7 @@ def main():
                 print("  (something's on the chute already, keeping the last empty photo)")
                 return old
             state["finder"], state["empty"] = finder, empty
+            state["light"] = brightness(cam.capture_array("lores"))
             if zooms:
                 hailo.finder = ItemFinder(cam.capture_array("main"), state["finder"].area)
             return state["finder"]
@@ -232,20 +289,77 @@ def main():
             if zooms and getattr(hailo, "finder", None):
                 hailo.finder.update(frame)
 
-        wait_until_steady(cam, 0.5)
-        relearn(force=True)
+        def brightness(frame):
+            """How bright the green plastic around the chute is. An item barely changes that."""
+            if "around" not in state:
+                state["around"] = ~grow(state["finder"].area, 31)
+            return float(np.median(np.asarray(small(frame).convert("L"))[state["around"]]))
+
+        def light_changed(frame):
+            now, then = brightness(frame) + 1, state["light"] + 1
+            return max(now / then, then / now) > LIGHT_CHANGE
+
+        def looks_bare():
+            """Ask the AI about the whole view, without comparing it to an older empty photo."""
+            hailo.finder = None
+            hailo.scores(cam.capture_array("main"))
+            return hailo.nothing_there
+
+        def get_ready(again=False):
+            """Lock the camera on the empty chute and learn what empty looks like."""
+            tries = 0
+            while True:
+                alive()                                      # (the longest wait in here is 20 s)
+                if not args.auto:
+                    print("Keep the chute EMPTY and your hands away for a few seconds...")
+                if again or tries:
+                    camera.unlock(cam)
+                    time.sleep(1)
+                camera.lock_colours(cam, ask=False)
+                camera.lock_focus_and_light(cam)
+                wait_until_steady(cam, 0.5)
+                relearn(force=True)
+                if not args.auto or not getattr(hailo, "objects", None):
+                    return
+                tries += 1
+                if tries > 9 and state["light"] >= TOO_DARK:
+                    print("Still not sure the chute is empty, starting anyway")
+                    return
+                if state["light"] < TOO_DARK:
+                    if tries == 1:
+                        print("Waiting: it's too dark to see")
+                    time.sleep(20)
+                elif looks_bare():
+                    relearn(force=True)
+                    return
+                elif tries % 3 == 0:
+                    print("Something's still on the chute, dropping it in garbage")
+                    lid.go(DEFAULT_BIN, 300)
+                    chute.open()
+                    time.sleep(DROP_SECONDS)
+                    chute.close()
+                    lid.go("home")
+                else:
+                    print("Something's on the chute, waiting for it to clear")
+                    time.sleep(3)
+
+        get_ready()
         bare_in_a_row = 0
 
         try:
             while True:
                 wait_for_item(cam, state["finder"], refresh)
+                if light_changed(cam.capture_array("lores")):
+                    print("  (the light changed a lot, setting the camera up again)")
+                    get_ready(again=True)
+                    continue
                 time.sleep(0.1)
                 frame = cam.capture_array("main")         # the exact picture the AI judges
                 stamp = int(time.time())
                 target, why = classify(cam, frame)
                 name = target or "nothing"
-                camera.save(frame, f"logs/{stamp}_{name}.jpg")              # training + B-roll
-                camera.save(state["empty"], f"logs/{stamp}_{name}_empty.jpg")  # what "empty" was then
+                save_photos({f"logs/{stamp}_{name}.jpg": frame,                  # training + B-roll
+                             f"logs/{stamp}_{name}_empty.jpg": state["empty"]})   # what "empty" was then
                 if target is None:
                     bare_in_a_row += 1
                     print(f"  -> not moving   [{why}]")

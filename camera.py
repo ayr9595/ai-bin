@@ -36,6 +36,11 @@ def lock_colours(cam, ask=True):
     return gains
 
 
+def unlock(cam):
+    """Let the camera adjust its colours and brightness again, before locking them for new light."""
+    cam.set_controls({"AwbEnable": True, "AeEnable": True})
+
+
 def lock_focus_and_light(cam):
     """Freeze focus and exposure on the empty chute.
 

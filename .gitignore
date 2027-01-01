@@ -1,5 +1,6 @@
 # Made on each device, so git pull never overwrites them
 positions.json
+.bin.lock
 dataset/
 logs/
 test_photos/
