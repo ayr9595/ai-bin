@@ -12,7 +12,7 @@ I'm building it for a YouTube video (coming soon), mostly because sorting trash 
 
 1. You put an item on the **chute**, a flap on top of the bin.
 2. The **camera** notices something landed and waits for it to sit still.
-3. Three AIs on the Raspberry Pi look at the photo and vote for garbage, recycling or compost. Two already know everyday objects by name, and one was trained only on trash and runs on the **AI HAT**.
+3. The Raspberry Pi compares the photo to the empty chute to find the item, and zooms in on it. Then its AIs vote for garbage, recycling or compost. One already knows everyday objects by name and has a slower big brother it asks when it isn't sure, and one was trained only on trash and runs on the **AI HAT**.
 4. Anything it isn't sure about goes to garbage, because one wrong item can mess up a whole recycling load.
 5. The **lid** (the whole spinning top) turns over that section, the chute opens, the item drops, and the lid goes back home.
 
@@ -26,6 +26,7 @@ The bin itself is round and split into 3 pizza-slice sections. The Pi, camera an
 - [x] Print and assemble the bottom part (the whole bin is built now, see photo)
 - [x] Train a first custom model on photos from the bin's own camera (the stock one only knows about 80 everyday things and once called an apple a person)
 - [x] Add two object models that know everyday items by name, so they can vote alongside the trash model
+- [x] Make the AI zoom in on the item, test 15 or so other AIs, and switch to the best ones
 - [ ] Test the new AI on the real bin and tune it until it gets things right
 - [ ] Sort an item end to end
 
@@ -46,20 +47,23 @@ The bin itself is round and split into 3 pizza-slice sections. The Pi, camera an
 | File | What it does |
 |---|---|
 | `sort_bin.py` | the main program: wait for an item, classify it, sort it |
-| `trash_ai.py` | the three AIs and how their votes add up |
+| `trash_ai.py` | the AIs and how their votes add up |
+| `zoom.py` | finds the item on the chute so the AI can zoom in on it |
 | `bin_hw.py` | servo control, with safety limits so the lid can't wind up its own cables |
 | `camera.py` | camera setup (autofocus, full view, colours locked on the empty chute) |
 | `01`–`05` | servo setup: find, set IDs, home the lid, teach slice positions, test moves |
 | `06`–`09` | camera and AI tests, plus `07` for collecting training photos |
 | `10_test_my_ai.py` | try the custom model without moving the servos |
 
-It runs on Raspberry Pi OS with the `hailo-all` package for the AI HAT and [`ftservo-python-sdk`](https://github.com/ftservo/FTServo_Python) for the servos. The object models need `onnxruntime`, and come from [OpenCLIP](https://github.com/mlfoundations/open_clip) (MIT license, trained on LAION-400M).
+It runs on Raspberry Pi OS with the `hailo-all` package for the AI HAT and [`ftservo-python-sdk`](https://github.com/ftservo/FTServo_Python) for the servos. The object models need `onnxruntime`. They're the base and large versions of [PE-Core](https://github.com/facebookresearch/perception_models) by Meta (Apache 2.0 license), shrunk to fit on the Pi, each with a small extra layer trained for this bin.
 
 ## Training photos
 
-The custom model learned from photos taken on the bin's own chute, plus two free photo sets:
+The AIs learned from photos taken on the bin's own chute, plus free photo sets. For the object models' extra layers, pieces of trash were cut out of these sets. The AI studied about 11,700 of them directly, plus 2,900 practice photos made by pasting some onto the empty chute.
 
 - [TrashNet](https://github.com/garythung/trashnet) by Gary Thung and Mindy Yang (MIT)
 - [RealWaste](https://archive.ics.uci.edu/dataset/908/realwaste) by Single, Iranmanesh and Raad, UCI Machine Learning Repository (CC BY 4.0)
+- [Open Images](https://storage.googleapis.com/openimages/web/index.html) by Google (photos CC BY 2.0, labels CC BY 4.0)
+- [Amazon Berkeley Objects](https://amazon-berkeley-objects.s3.amazonaws.com/index.html) by Amazon and UC Berkeley (CC BY 4.0)
 
-Trained with [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) (AGPL-3.0).
+The small trash model was trained with [Ultralytics YOLO](https://github.com/ultralytics/ultralytics) (AGPL-3.0).
