@@ -213,9 +213,16 @@ def main():
         zooms = hasattr(hailo, "set_empty")      # the custom AI zooms in using an empty-chute photo
         state = {}
 
-        def relearn():
-            area = state["finder"].area if "finder" in state else None   # the chute doesn't move
-            state["finder"], state["empty"] = look_at_empty(cam, area)
+        def relearn(force=False):
+            old = state.get("finder")
+            area = old.area if old else None                  # the chute doesn't move in the picture
+            finder, empty = look_at_empty(cam, area)
+            if old and not force and old.find(empty):
+                # The view doesn't match the last empty chute: a hand or a new item is
+                # already there. Keep the old "empty" so that item still gets noticed.
+                print("  (something's on the chute already, keeping the last empty photo)")
+                return old
+            state["finder"], state["empty"] = finder, empty
             if zooms:
                 hailo.finder = ItemFinder(cam.capture_array("main"), state["finder"].area)
             return state["finder"]
@@ -226,7 +233,7 @@ def main():
                 hailo.finder.update(frame)
 
         wait_until_steady(cam, 0.5)
-        relearn()
+        relearn(force=True)
         bare_in_a_row = 0
 
         try:
@@ -245,7 +252,7 @@ def main():
                     if bare_in_a_row >= GIVE_UP_EMPTY:
                         print("  (re-learning the empty chute, the light must have changed)")
                         wait_until_steady(cam, 0.5)
-                        relearn()
+                        relearn(force=True)
                         bare_in_a_row = 0
                     continue
                 bare_in_a_row = 0
