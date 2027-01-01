@@ -17,7 +17,7 @@ How it decides:
      counts for less, because it calls too many things recycling.
 
 It can also tell when there's nothing on the chute: nothing_there is True when the first look says the
-photo is just a bare chute, even with a shadow on it or out of focus. It learned that from 66 photos of
+photo is just a bare chute, even with a shadow on it or out of focus. It learned that from 77 photos of
 the bin sorting nothing at all.
 
 Recycling also has to win by a bit (RECYCLING_PENALTY), since one wrong thing in the
@@ -178,7 +178,8 @@ class TrashAI:
             return own
         box = self.finder.find(frame) if self.finder else None
         votes, names = self.objects.vote(frame, box)
-        self.nothing_there = self.objects.emptiness > EMPTY_SCORE
+        # believe it sooner if nothing stood out on the chute in the first place
+        self.nothing_there = self.objects.emptiness > (EMPTY_SCORE if box or not self.finder else 0)
         votes = votes + SMALL_MODEL_VOTE * np.log(own + 1e-4)
         votes[CLASSES.index("recycling")] -= RECYCLING_PENALTY
         self.looks_like = self.objects.best_name(names, int(np.argmax(votes)))
