@@ -6,12 +6,12 @@ A trash bin that sorts itself. Drop something on the chute, a camera and a littl
 
 I'm building it for a YouTube video (coming soon), mostly because sorting trash is kinda confusing and a lot of it ends up in the wrong bin.
 
-> 🚧 **Work in progress.** The bin is fully built and its AI runs on the AI HAT, but the AI still gets things wrong and the bin doesn't sort on its own yet.
+> 🚧 **Work in progress.** The bin is fully built and it sorts real items on its own now 🎉 The AI still gets some things wrong, and it sometimes sorted when nothing was on the chute, so that fix is being tested.
 
 ## How it works
 
 1. You put an item on the **chute**, a flap on top of the bin.
-2. The **camera** notices something landed and waits for it to sit still.
+2. The **camera** notices something landed and waits until it's been sitting still for a second, so a passing hand or shadow doesn't count.
 3. The Raspberry Pi compares the photo to the empty chute to find the item, and zooms in on it. Then its AIs vote for garbage, recycling or compost. One already knows everyday objects by name and has a slower big brother it asks when it isn't sure, and one was trained only on trash and runs on the **AI HAT**.
 4. Anything it isn't sure about goes to garbage, because one wrong item can mess up a whole recycling load.
 5. The **lid** (the whole spinning top) turns over that section, the chute opens, the item drops, and the lid goes back home.
@@ -27,8 +27,9 @@ The bin itself is round and split into 3 pizza-slice sections. The Pi, camera an
 - [x] Train a first custom model on photos from the bin's own camera (the stock one only knows about 80 everyday things and once called an apple a person)
 - [x] Add two object models that know everyday items by name, so they can vote alongside the trash model
 - [x] Make the AI zoom in on the item, test 15 or so other AIs, and switch to the best ones
-- [ ] Test the new AI on the real bin and tune it until it gets things right
-- [ ] Sort an item end to end
+- [x] Sort an item end to end (first real sorts with the AI on 2027-01-01)
+- [ ] Stop it sorting an empty chute: it kept going off by itself, mostly because autofocus made the "empty" photo blurry. Focus is locked now, it ignores soft light changes and shadows, and the AI double-checks the chute isn't bare (fix written, not tested on the real bin yet)
+- [ ] Keep tuning the AI until it gets things right
 
 ## Parts
 
@@ -50,7 +51,7 @@ The bin itself is round and split into 3 pizza-slice sections. The Pi, camera an
 | `trash_ai.py` | the AIs and how their votes add up |
 | `zoom.py` | finds the item on the chute so the AI can zoom in on it |
 | `bin_hw.py` | servo control, with safety limits so the lid can't wind up its own cables |
-| `camera.py` | camera setup (autofocus, full view, colours locked on the empty chute) |
+| `camera.py` | camera setup (full view, with colours, focus and exposure locked on the empty chute) |
 | `01`–`05` | servo setup: find, set IDs, home the lid, teach slice positions, test moves |
 | `06`–`09` | camera and AI tests, plus `07` for collecting training photos |
 | `10_test_my_ai.py` | try the custom model without moving the servos |
