@@ -8,6 +8,9 @@ from PIL import Image, ImageFilter
 
 W, H = 480, 270              # size used for comparing, small so it's fast
 CHANGE = 16                  # higher = only bigger differences count as the item
+SOFTEN = 1.0                 # blur before comparing, so focus wobble isn't an item
+SMOOTH = 8                   # changes spread wider than about this many pixels are light, not an item
+DARKER_COUNTS = 0.5          # getting darker counts half as much as getting brighter (shadows)
 
 
 def small(frame):
@@ -18,6 +21,17 @@ def blur(a, radius):
     """Blur one layer of numbers (0-255)."""
     return np.asarray(Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).filter(
         ImageFilter.GaussianBlur(radius)), dtype=np.float32)
+
+
+def box_blur(a, r):
+    """Average over a (2r+1) square, done twice (close to a Gaussian). Works on any numbers."""
+    for _ in range(2):
+        for axis in (0, 1):
+            p = np.pad(a, [(r + 1, r) if ax == axis else (0, 0) for ax in range(a.ndim)], mode="edge")
+            c = np.cumsum(p, axis=axis, dtype=np.float64)
+            a = ((np.take(c, range(2 * r + 1, c.shape[axis]), axis=axis) -
+                  np.take(c, range(0, c.shape[axis] - 2 * r - 1), axis=axis)) / (2 * r + 1)).astype(np.float32)
+    return a
 
 
 def grow(mask, size):
@@ -70,17 +84,43 @@ class ItemFinder:
     def __init__(self, empty_frame):
         """empty_frame: a photo of the chute with nothing on it."""
         img = small(empty_frame)
-        self.empty = np.asarray(img, dtype=np.float32)
+        self.empty = self.prep(img)
         self.area = chute_area(img)
+        yy, xx = np.mgrid[0:H, 0:W] / np.array([H, W]).reshape(2, 1, 1) - 0.5
+        self.terms = np.stack([np.ones_like(xx), xx, yy, xx * xx, yy * yy, xx * yy], -1)
+
+    @staticmethod
+    def prep(img):
+        """Soften the photo a little, so small focus changes don't look like an item."""
+        return np.asarray(img.filter(ImageFilter.GaussianBlur(SOFTEN)), dtype=np.float32)
+
+    def light_map(self, a, b, area):
+        """How much brighter or darker each part of the chute got, as a smooth curve.
+
+        Light from a window or a lamp changes smoothly across the chute, an item doesn't.
+        So it fits a gentle curve to the change, ignoring the spots that fit worst (the item).
+        """
+        t = self.terms[area][::7]
+        ratio = ((a[area] + 4) / (b[area] + 4))[::7]
+        keep = np.ones(len(t), dtype=bool)
+        for _ in range(3):
+            coef = np.linalg.lstsq(t[keep], ratio[keep], rcond=None)[0]
+            err = np.abs(t @ coef - ratio).max(1)
+            keep = err <= np.percentile(err, 70)
+        return np.clip(self.terms @ coef, 0.3, 3)
 
     def find(self, frame):
         """Return (left, top, right, bottom) as fractions of the photo, or None if nothing changed."""
-        a, b, area = np.asarray(small(frame), dtype=np.float32), self.empty, self.area
-        b = b * np.median((a[area] + 4) / (b[area] + 4), axis=0)        # ignore small light changes
+        a, b, area = self.prep(small(frame)), self.empty, self.area
+        b = b * self.light_map(a, b, area)             # undo changes in the light across the chute
         d = a - b
+        # Keep only sharp changes. Light and shadows change gently across the chute, items have edges.
+        d = d - box_blur(d, SMOOTH)
         light = d.mean(2)
-        colour = np.max([blur(np.abs(d[:, :, c] - light), 1.2) for c in range(3)], axis=0)
-        ga, gb = blur(a.mean(2), 1), blur(b.mean(2), 1)
+        # A shadow only makes things darker, so darker counts for less than brighter
+        light = np.where(light > 0, light, DARKER_COUNTS * light)
+        colour = np.max([blur(np.abs(d[:, :, c] - d.mean(2)), 1.2) for c in range(3)], axis=0)
+        ga, gb = a.mean(2), b.mean(2)
         edges = np.zeros((H, W), dtype=np.float32)
         lap = [np.abs(4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]) for g in (ga, gb)]
         edges[1:-1, 1:-1] = np.maximum(lap[0] - lap[1], 0)              # catches white things on a white chute
