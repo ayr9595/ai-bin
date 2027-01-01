@@ -81,13 +81,21 @@ def chute_area(empty):
 
 
 class ItemFinder:
-    def __init__(self, empty_frame):
-        """empty_frame: a photo of the chute with nothing on it."""
+    def __init__(self, empty_frame, area=None):
+        """empty_frame: a photo of the chute with nothing on it.
+
+        area: where the chute is, from an earlier ItemFinder (finder.area). The chute
+        doesn't move in the picture, so passing it skips the slowest part.
+        """
         img = small(empty_frame)
         self.empty = self.prep(img)
-        self.area = chute_area(img)
+        self.area = chute_area(img) if area is None else area
         yy, xx = np.mgrid[0:H, 0:W] / np.array([H, W]).reshape(2, 1, 1) - 0.5
         self.terms = np.stack([np.ones_like(xx), xx, yy, xx * xx, yy * yy, xx * yy], -1)
+
+    def update(self, empty_frame, amount=0.25):
+        """Blend a new photo of the (still empty) chute in, to follow slow light changes. Cheap."""
+        self.empty = (1 - amount) * self.empty + amount * self.prep(small(empty_frame))
 
     @staticmethod
     def prep(img):
