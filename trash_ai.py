@@ -16,6 +16,10 @@ How it decides:
   4. The small custom model, trained only on trash photos, runs on the AI HAT if it can. Its vote
      counts for less, because it calls too many things recycling.
 
+It can also tell when there's nothing on the chute: nothing_there is True when the first look says the
+photo is just a bare chute, even with a shadow on it or out of focus. It learned that from 66 photos of
+the bin sorting nothing at all.
+
 Recycling also has to win by a bit (RECYCLING_PENALTY), since one wrong thing in the
 recycling can ruin the good stuff.
 """
@@ -44,6 +48,7 @@ SMALL_MODEL_VOTE = 0.15      # how much the small custom model counts
 MEMORY_VOTE = 30             # how much a photo it remembers counts, 0 = off
 MEMORY_MATCH = 0.85          # how alike (0 to 1) two photos have to be before memory counts
 RECYCLING_PENALTY = 0.75     # higher = fewer things go in recycling, 0 = off
+EMPTY_SCORE = 0.3            # how sure it has to be that the chute is bare (about -1 to 1), higher = says it less often
 
 
 def shrink(frame):
@@ -71,6 +76,7 @@ class ObjectModel:
         self.fast = onnxruntime.InferenceSession(os.path.join(MODELS, "see_fast.onnx"),
                                                  providers=["CPUExecutionProvider"])
         self.big = None
+        self.emptiness = -1.0        # how much the last photo looked like a bare chute
         parts = sorted(glob.glob(os.path.join(MODELS, "see_pe.onnx.part*")))
         if LOOK_TWICE and parts:
             whole_file = b"".join(open(p, "rb").read() for p in parts)
@@ -106,6 +112,10 @@ class ObjectModel:
         """Log scores for the 3 bins, plus how well each object name fits."""
         picture = zoom.zoom(frame, box, ZOOM_SIZE) if box is not None else frame
         votes, names, seen = self.look(picture, "fast")
+        if "empty_w" in self.head:
+            self.emptiness = float(self.head["empty_w"] @ (seen / np.linalg.norm(seen)) + self.head["empty_b"])
+            if self.emptiness > EMPTY_SCORE:
+                return 2 * votes, names          # nothing there, so don't waste time on a second look
         memory = self.remember(seen)
         total = 2 * votes + memory
         if self.big and self.lead(total) <= SURE_ENOUGH:
@@ -123,6 +133,7 @@ class TrashAI:
     def __init__(self):
         self.hailo = self.net = self.objects = self.finder = None
         self.looks_like = ""
+        self.nothing_there = False   # True when the last photo was just a bare chute
         if os.path.exists(HEF):
             try:
                 from picamera2.devices import Hailo
@@ -159,7 +170,7 @@ class TrashAI:
         """Return the three scores (they add up to 1) for one camera frame.
 
         Bigger frames are better, because it zooms in. self.looks_like is then the best
-        matching object name in the bin it picked.
+        matching object name in the bin it picked. Check self.nothing_there before you trust them.
         """
         small = shrink(frame)
         own = self.small_scores(small)
@@ -167,6 +178,7 @@ class TrashAI:
             return own
         box = self.finder.find(frame) if self.finder else None
         votes, names = self.objects.vote(frame, box)
+        self.nothing_there = self.objects.emptiness > EMPTY_SCORE
         votes = votes + SMALL_MODEL_VOTE * np.log(own + 1e-4)
         votes[CLASSES.index("recycling")] -= RECYCLING_PENALTY
         self.looks_like = self.objects.best_name(names, int(np.argmax(votes)))
