@@ -75,10 +75,26 @@ def steps_to_deg(steps):
     return steps * 360 / 4096
 
 
+def only_one_copy():
+    """Stop two scripts from moving the servos at the same time (Pi only)."""
+    try:
+        import fcntl
+    except ImportError:
+        return None                      # Windows
+    lock = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".bin.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit("The bin is already running, probably from auto start. Stop it first:\n"
+                         "  bash autostart.sh stop")
+    return lock                          # the lock lasts as long as this file stays open
+
+
 class Bus:
     """Thin wrapper so the other scripts stay short."""
 
     def __init__(self, port=None):
+        self.lock = only_one_copy()
         self.port_name = port or find_port()
         self.port = PortHandler(self.port_name)
         if not self.port.openPort():
@@ -89,6 +105,8 @@ class Bus:
 
     def close(self):
         self.port.closePort()
+        if self.lock:
+            self.lock.close()
 
     def __enter__(self):
         return self

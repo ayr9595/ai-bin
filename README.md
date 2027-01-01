@@ -6,7 +6,7 @@ A trash bin that sorts itself. Drop something on the chute, a camera and a littl
 
 I'm building it for a YouTube video (coming soon), mostly because sorting trash is kinda confusing and a lot of it ends up in the wrong bin.
 
-> 🚧 **Work in progress.** The bin is fully built and it sorts real items on its own now 🎉 The AI still gets some things wrong, and big shadows can still fool it into sorting an empty chute.
+> 🚧 **Work in progress.** The bin is fully built and it sorts real items on its own now 🎉 The AI still gets some things wrong, and next up is making it run without a computer.
 
 ## How it works
 
@@ -28,9 +28,10 @@ The bin itself is round and split into 3 pizza-slice sections. The Pi, camera an
 - [x] Add two object models that know everyday items by name, so they can vote alongside the trash model
 - [x] Make the AI zoom in on the item, test 15 or so other AIs, and switch to the best ones
 - [x] Sort an item end to end (first real sorts with the AI on 2027-01-01)
-- [x] Mostly stop it sorting an empty chute: it kept going off by itself, mostly because autofocus made the "empty" photo blurry. Focus is locked now, it ignores soft light changes and shadows, and the AI double-checks the chute isn't bare. On the real bin it ghosts a lot less, but a head shadow can still set it off
-- [ ] Ignore shadows and notice clear tape: it now checks if the chute's brushed texture is covered up, because a shadow doesn't hide the texture and an item does (works on saved photos, not tested on the real bin yet)
-- [ ] Get it back up to speed: the fix made it slower to notice items and to get ready again after a sort, so the waits were cut back (being tested)
+- [x] Stop it sorting an empty chute: it kept going off by itself, mostly because autofocus made the "empty" photo blurry. Focus is locked now, and the AI double-checks the chute isn't bare
+- [x] Ignore shadows and notice clear tape: it checks if the chute's brushed texture is covered up, because a shadow doesn't hide the texture and an item does
+- [x] Speed it up, then sort 5 items in a row on the real bin: 5 out of 5 right, no empty sorts, about 2.5 to 6 seconds each to decide (2027-01-01)
+- [ ] Start sorting by itself when it's plugged in, with no computer (written, not tested on the real bin yet)
 - [ ] Keep tuning the AI until it gets things right
 
 ## Parts
@@ -50,6 +51,7 @@ The bin itself is round and split into 3 pizza-slice sections. The Pi, camera an
 | File | What it does |
 |---|---|
 | `sort_bin.py` | the main program: wait for an item, classify it, sort it |
+| `autostart.sh` | makes the bin start by itself when it gets power, or turns that off |
 | `trash_ai.py` | the AIs and how their votes add up |
 | `zoom.py` | finds the item on the chute so the AI can zoom in on it |
 | `bin_hw.py` | servo control, with safety limits so the lid can't wind up its own cables |
