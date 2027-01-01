@@ -27,7 +27,10 @@ from zoom import ItemFinder
 # ---- tune these ----------------------------------------------------------
 PIXEL_CHANGE = 30        # a pixel counts as "moving" if it differs by this much (0-255)
 MOVING_AREA = 0.01       # something is moving if this fraction of the view changed (1%)
-SETTLE_SECONDS = 0.8     # item must sit still this long before we classify
+SETTLE_SECONDS = 1.0     # item must be seen, sitting still, this long before we classify
+STEADY_SECONDS = 1.5     # after the lid gets home, wait this long before learning the empty chute
+REFRESH_SECONDS = 3.0    # while the chute stays empty, re-learn it this often (slow light changes)
+GIVE_UP_EMPTY = 3        # after this many "nothing there after all", re-learn the empty chute
 DROP_SECONDS = 1.2       # how long the chute stays open
 MIN_SCORE = 0.40         # stock model: ignore AI guesses below this confidence
 SURE_SCORE = 0.45        # custom model: less sure than this goes to garbage
@@ -61,27 +64,53 @@ def gray_small(frame):
     return g[::8, ::8].astype(np.float32)
 
 
+def is_moving(a, b):
+    return (np.abs(gray_small(a) - gray_small(b)) > PIXEL_CHANGE).mean() > MOVING_AREA
+
+
+def wait_until_steady(cam, wait=STEADY_SECONDS):
+    """Let the lid stop wobbling and hands get out of the way before we look."""
+    time.sleep(wait)
+    prev = cam.capture_array("lores")
+    for _ in range(50):
+        time.sleep(0.2)
+        frame = cam.capture_array("lores")
+        if not is_moving(prev, frame):
+            return
+        prev = frame
+
+
 def look_at_empty(cam, n=10):
     """Remember what the empty chute looks like, so anything new on it stands out."""
     frames = [cam.capture_array("lores")[:, :, :3] for _ in range(n)]
-    return ItemFinder(np.mean(frames, axis=0).astype(np.uint8))
+    empty = np.mean(frames, axis=0).astype(np.uint8)
+    return ItemFinder(empty), empty
 
 
-def wait_for_item(cam, finder):
+def wait_for_item(cam, finder, relearn):
+    """Return once something new has sat still on the chute for SETTLE_SECONDS.
+
+    "Still" means the view hasn't changed since the start of that wait, not just
+    since the last frame, so a hand that slowly moves away doesn't count. While
+    the chute stays empty it calls relearn() every few seconds, so slow changes
+    in the room light become part of the "empty" picture.
+    """
     print("\nWaiting for an item on the chute...")
-    still_since = None
-    prev = None
+    still_since = anchor = None
+    last_refresh = time.time()
     while True:
         frame = cam.capture_array("lores")
-        g = gray_small(frame)
-        moving = prev is not None and (np.abs(g - prev) > PIXEL_CHANGE).mean() > MOVING_AREA
-        prev = g
-        if not moving and finder.find(frame):
-            still_since = still_since or time.time()
+        box = finder.find(frame)
+        if box and anchor is not None and not is_moving(anchor, frame):
             if time.time() - still_since >= SETTLE_SECONDS:
                 return
+        elif box:
+            still_since, anchor = time.time(), frame       # something new: start timing
         else:
-            still_since = None
+            still_since = anchor = None
+            if time.time() - last_refresh > REFRESH_SECONDS:
+                finder = relearn()
+                last_refresh = time.time()
 
 
 def make_ai_classifier():
@@ -89,7 +118,7 @@ def make_ai_classifier():
 
     hailo = Hailo(HEF)
 
-    def classify(cam):
+    def classify(cam, frame):
         votes = Counter()
         best = {}
         for _ in range(5):
@@ -120,8 +149,10 @@ def make_custom_classifier():
     ai = TrashAI()
     print("Custom trash model running on:", ai.where)
 
-    def classify(cam):
-        scores = ai.scores(cam.capture_array("main"))
+    def classify(cam, frame):
+        scores = ai.scores(frame)
+        if getattr(ai, "nothing_there", False):
+            return None, "the AI sees a bare chute"
         i = int(np.argmax(scores))
         looks = f", looks like {ai.looks_like}" if ai.looks_like else ""
         if scores[i] < SURE_SCORE:
@@ -134,7 +165,7 @@ def make_custom_classifier():
 def manual_classifier(bins):
     keys = {b[0]: b for b in bins}
 
-    def classify(cam):
+    def classify(cam, frame):
         while True:
             k = input(f"What is it? {'/'.join(keys)} > ").strip().lower()[:1]
             if k in keys:
@@ -163,25 +194,48 @@ def main():
             except Exception as e:
                 raise SystemExit(f"AI not ready ({e}). Run `hailortcli fw-control identify`, or use --manual.")
 
-        camera.start(cam, ai_stream=True)   # full view + autofocus, same as 09
+        camera.start(cam, ai_stream=True)   # full view, same as 09
 
         lid = Lid(bus, pos)
         chute = Chute(bus, pos)
         chute.close()
         lid.go("home")
-        print("Keep the chute EMPTY for a few seconds...")
+        print("Keep the chute EMPTY and your hands away for a few seconds...")
         camera.lock_colours(cam, ask=False)
-        finder = look_at_empty(cam)
+        camera.lock_focus_and_light(cam)
         zooms = hasattr(hailo, "set_empty")      # the custom AI zooms in using an empty-chute photo
-        if zooms:
-            hailo.set_empty(cam.capture_array("main"))
+        state = {}
+
+        def relearn():
+            state["finder"], state["empty"] = look_at_empty(cam)
+            if zooms:
+                hailo.set_empty(cam.capture_array("main"))
+            return state["finder"]
+
+        wait_until_steady(cam, 0.5)
+        relearn()
+        bare_in_a_row = 0
 
         try:
             while True:
-                wait_for_item(cam, finder)
+                wait_for_item(cam, state["finder"], relearn)
+                time.sleep(0.3)
+                frame = cam.capture_array("main")         # the exact picture the AI judges
                 stamp = int(time.time())
-                cam.capture_file(f"logs/{stamp}.jpg")     # keep every item for training + B-roll
-                target, why = classify(cam)
+                target, why = classify(cam, frame)
+                name = target or "nothing"
+                camera.save(frame, f"logs/{stamp}_{name}.jpg")              # training + B-roll
+                camera.save(state["empty"], f"logs/{stamp}_{name}_empty.jpg")  # what "empty" was then
+                if target is None:
+                    bare_in_a_row += 1
+                    print(f"  -> not moving   [{why}]")
+                    if bare_in_a_row >= GIVE_UP_EMPTY:
+                        print("  (re-learning the empty chute, the light must have changed)")
+                        wait_until_steady(cam, 0.5)
+                        relearn()
+                        bare_in_a_row = 0
+                    continue
+                bare_in_a_row = 0
                 if target not in pos["lid"]:
                     print(f"  '{target}' has no taught position, using {DEFAULT_BIN}")
                     target = DEFAULT_BIN
@@ -193,10 +247,8 @@ def main():
                 chute.close()
                 lid.go("home")
 
-                time.sleep(0.5)
-                finder = look_at_empty(cam)
-                if zooms:
-                    hailo.set_empty(cam.capture_array("main"))
+                wait_until_steady(cam)
+                relearn()
         except KeyboardInterrupt:
             print("\nStopping. Parking the lid at home.")
             chute.close()

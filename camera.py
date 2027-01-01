@@ -36,6 +36,33 @@ def lock_colours(cam, ask=True):
     return gains
 
 
+def lock_focus_and_light(cam):
+    """Freeze focus and exposure on the empty chute.
+
+    With autofocus left on, the camera refocuses down into the bin every time the
+    chute opens, and for a moment the chute looks blurry. A blurry "empty chute"
+    photo makes the sharp empty chute look like an item, so the bin sorts nothing.
+    The chute is always the same distance from the camera, so one focus is enough.
+    """
+    if not cam.autofocus_cycle():                        # focus once on the chute, and wait
+        print("  (autofocus wasn't sure, using its best guess)")
+    m = cam.capture_metadata()
+    controls = {"AfMode": 0, "AeEnable": False,
+                "ExposureTime": m["ExposureTime"], "AnalogueGain": m["AnalogueGain"]}
+    if "LensPosition" in m:
+        controls["LensPosition"] = m["LensPosition"]
+    cam.set_controls(controls)
+    time.sleep(0.5)
+    print(f"Focus and exposure locked (lens {m.get('LensPosition', '?')}, "
+          f"exposure {m['ExposureTime']} us, gain {m['AnalogueGain']:.2f})")
+
+
+def save(frame, path):
+    """Save a camera array as a JPEG. "BGR888" arrays from picamera2 are in RGB order."""
+    from PIL import Image
+    Image.fromarray(np.ascontiguousarray(frame[:, :, :3])).save(path, quality=90)
+
+
 def to_square(frame):
     """Pad a 640x360 picture with black bars to the 640x640 the AI model wants."""
     square = np.zeros((640, 640, 3), dtype=np.uint8)
