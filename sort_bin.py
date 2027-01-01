@@ -27,9 +27,10 @@ from zoom import ItemFinder
 # ---- tune these ----------------------------------------------------------
 PIXEL_CHANGE = 30        # a pixel counts as "moving" if it differs by this much (0-255)
 MOVING_AREA = 0.01       # something is moving if this fraction of the view changed (1%)
-SETTLE_SECONDS = 1.0     # item must be seen, sitting still, this long before we classify
-STEADY_SECONDS = 1.5     # after the lid gets home, wait this long before learning the empty chute
-REFRESH_SECONDS = 3.0    # while the chute stays empty, re-learn it this often (slow light changes)
+SETTLE_SECONDS = 0.7     # item must be seen, sitting still, this long before we classify
+STEADY_SECONDS = 0.6     # after the lid gets home, wait this long before learning the empty chute
+REFRESH_SECONDS = 2.0    # while the chute stays empty, blend in a fresh look this often (slow light changes)
+QUIET_SECONDS = 4.0      # ...but only after nothing in view has moved for this long
 GIVE_UP_EMPTY = 3        # after this many "nothing there after all", re-learn the empty chute
 DROP_SECONDS = 1.2       # how long the chute stays open
 MIN_SCORE = 0.40         # stock model: ignore AI guesses below this confidence
@@ -80,26 +81,29 @@ def wait_until_steady(cam, wait=STEADY_SECONDS):
         prev = frame
 
 
-def look_at_empty(cam, n=10):
+def look_at_empty(cam, area=None, n=4):
     """Remember what the empty chute looks like, so anything new on it stands out."""
     frames = [cam.capture_array("lores")[:, :, :3] for _ in range(n)]
     empty = np.mean(frames, axis=0).astype(np.uint8)
-    return ItemFinder(empty), empty
+    return ItemFinder(empty, area), empty
 
 
-def wait_for_item(cam, finder, relearn):
+def wait_for_item(cam, finder, refresh):
     """Return once something new has sat still on the chute for SETTLE_SECONDS.
 
     "Still" means the view hasn't changed since the start of that wait, not just
     since the last frame, so a hand that slowly moves away doesn't count. While
-    the chute stays empty it calls relearn() every few seconds, so slow changes
-    in the room light become part of the "empty" picture.
+    the chute stays empty it blends the latest frame into the "empty" picture
+    every few seconds (refresh), so slow changes in the room light don't count.
     """
     print("\nWaiting for an item on the chute...")
-    still_since = anchor = None
-    last_refresh = time.time()
+    still_since = anchor = prev = None
+    last_refresh = quiet_since = time.time()
     while True:
         frame = cam.capture_array("lores")
+        if prev is not None and is_moving(prev, frame):
+            quiet_since = time.time()                      # a hand or something moved
+        prev = frame
         box = finder.find(frame)
         if box and anchor is not None and not is_moving(anchor, frame):
             if time.time() - still_since >= SETTLE_SECONDS:
@@ -108,9 +112,12 @@ def wait_for_item(cam, finder, relearn):
             still_since, anchor = time.time(), frame       # something new: start timing
         else:
             still_since = anchor = None
-            if time.time() - last_refresh > REFRESH_SECONDS:
-                finder = relearn()
-                last_refresh = time.time()
+            # Only blend in a new look once nothing has moved for a while, so a hand
+            # placing something (like clear tape) never becomes part of "empty".
+            now = time.time()
+            if now - last_refresh > REFRESH_SECONDS and now - quiet_since > QUIET_SECONDS:
+                refresh(frame)
+                last_refresh = now
 
 
 def make_ai_classifier():
@@ -206,20 +213,33 @@ def main():
         zooms = hasattr(hailo, "set_empty")      # the custom AI zooms in using an empty-chute photo
         state = {}
 
-        def relearn():
-            state["finder"], state["empty"] = look_at_empty(cam)
+        def relearn(force=False):
+            old = state.get("finder")
+            area = old.area if old else None                  # the chute doesn't move in the picture
+            finder, empty = look_at_empty(cam, area)
+            if old and not force and old.find(empty):
+                # The view doesn't match the last empty chute: a hand or a new item is
+                # already there. Keep the old "empty" so that item still gets noticed.
+                print("  (something's on the chute already, keeping the last empty photo)")
+                return old
+            state["finder"], state["empty"] = finder, empty
             if zooms:
-                hailo.set_empty(cam.capture_array("main"))
+                hailo.finder = ItemFinder(cam.capture_array("main"), state["finder"].area)
             return state["finder"]
 
+        def refresh(frame):
+            state["finder"].update(frame)
+            if zooms and getattr(hailo, "finder", None):
+                hailo.finder.update(frame)
+
         wait_until_steady(cam, 0.5)
-        relearn()
+        relearn(force=True)
         bare_in_a_row = 0
 
         try:
             while True:
-                wait_for_item(cam, state["finder"], relearn)
-                time.sleep(0.3)
+                wait_for_item(cam, state["finder"], refresh)
+                time.sleep(0.1)
                 frame = cam.capture_array("main")         # the exact picture the AI judges
                 stamp = int(time.time())
                 target, why = classify(cam, frame)
@@ -232,7 +252,7 @@ def main():
                     if bare_in_a_row >= GIVE_UP_EMPTY:
                         print("  (re-learning the empty chute, the light must have changed)")
                         wait_until_steady(cam, 0.5)
-                        relearn()
+                        relearn(force=True)
                         bare_in_a_row = 0
                     continue
                 bare_in_a_row = 0

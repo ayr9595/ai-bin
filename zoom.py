@@ -1,36 +1,33 @@
-"""Finds the item on the chute, so the AI can zoom in on it.
+"""Finds the item on the chute, so the bin knows when to sort and the AI can zoom in on it.
 
-It compares the photo with a photo of the empty chute. Whatever changed is the item.
-Without zooming, a small piece of cardboard is only a few pixels wide by the time the AI sees it.
+The chute has a fine brushed texture. A shadow makes it darker, but the texture is still there.
+An item covers it up, even clear tape. So for every small spot it checks if the texture still matches
+the photo of the empty chute, and the spots that don't match are the item.
+
+This needs the camera's focus to stay locked, because a blurry photo has no texture.
 """
 import numpy as np
 from PIL import Image, ImageFilter
 
 W, H = 480, 270              # size used for comparing, small so it's fast
-CHANGE = 16                  # higher = only bigger differences count as the item
-SOFTEN = 1.0                 # blur before comparing, so focus wobble isn't an item
-SMOOTH = 8                   # changes spread wider than about this many pixels are light, not an item
-DARKER_COUNTS = 0.5          # getting darker counts half as much as getting brighter (shadows)
+FINE = 3                     # only details smaller than about this many pixels count as texture
+SPOT = 6                     # size of the spots it compares
+GONE = 0.2                   # a spot is surely covered when its texture matches less than this (1 = same)
+DOUBTFUL = 0.5               # below this, a spot still counts if it touches one that's surely covered
+SMALLEST = 60                # ignore covered areas smaller than this many pixels
 
 
 def small(frame):
     return Image.fromarray(np.ascontiguousarray(frame[:, :, :3])).resize((W, H), Image.BOX)
 
 
-def blur(a, radius):
-    """Blur one layer of numbers (0-255)."""
-    return np.asarray(Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).filter(
-        ImageFilter.GaussianBlur(radius)), dtype=np.float32)
-
-
-def box_blur(a, r):
-    """Average over a (2r+1) square, done twice (close to a Gaussian). Works on any numbers."""
-    for _ in range(2):
-        for axis in (0, 1):
-            p = np.pad(a, [(r + 1, r) if ax == axis else (0, 0) for ax in range(a.ndim)], mode="edge")
-            c = np.cumsum(p, axis=axis, dtype=np.float64)
-            a = ((np.take(c, range(2 * r + 1, c.shape[axis]), axis=axis) -
-                  np.take(c, range(0, c.shape[axis] - 2 * r - 1), axis=axis)) / (2 * r + 1)).astype(np.float32)
+def average(a, r):
+    """Average over the (2r+1) square around each pixel."""
+    for axis in (0, 1):
+        n = a.shape[axis]
+        p = np.pad(a, [(r + 1, r) if x == axis else (0, 0) for x in (0, 1)], mode="edge")
+        c = np.cumsum(p, axis=axis, dtype=np.float32)
+        a = (np.take(c, range(2 * r + 1, 2 * r + 1 + n), axis=axis) - np.take(c, range(n), axis=axis)) / (2 * r + 1)
     return a
 
 
@@ -81,58 +78,49 @@ def chute_area(empty):
 
 
 class ItemFinder:
-    def __init__(self, empty_frame):
-        """empty_frame: a photo of the chute with nothing on it."""
-        img = small(empty_frame)
-        self.empty = self.prep(img)
-        self.area = chute_area(img)
-        yy, xx = np.mgrid[0:H, 0:W] / np.array([H, W]).reshape(2, 1, 1) - 0.5
-        self.terms = np.stack([np.ones_like(xx), xx, yy, xx * xx, yy * yy, xx * yy], -1)
+    def __init__(self, empty_frame, area=None):
+        """empty_frame: a photo of the chute with nothing on it.
+
+        area: where the chute is, from an earlier ItemFinder (finder.area). The chute
+        doesn't move in the picture, so passing it skips the slowest part.
+        """
+        self.area = shrink_mask(chute_area(small(empty_frame)), 5) if area is None else area
+        self.learn(self.texture(empty_frame))
+
+    def learn(self, texture):
+        self.empty = texture
+        # also try it moved by 1 pixel each way, because the chute never closes in exactly the same spot
+        self.moved = [np.roll(texture, (y, x), (0, 1)) for y in (-1, 0, 1) for x in (-1, 0, 1)]
+        self.power = [average(t * t, SPOT) + 0.5 for t in self.moved]
+
+    def update(self, empty_frame, amount=0.25):
+        """Blend a new photo of the (still empty) chute in, to follow slow changes. Cheap."""
+        self.learn((1 - amount) * self.empty + amount * self.texture(empty_frame))
 
     @staticmethod
-    def prep(img):
-        """Soften the photo a little, so small focus changes don't look like an item."""
-        return np.asarray(img.filter(ImageFilter.GaussianBlur(SOFTEN)), dtype=np.float32)
+    def texture(frame):
+        """Just the fine details, without the light and shadows."""
+        gray = np.asarray(small(frame).convert("L"), dtype=np.float32)
+        return gray - average(gray, FINE)
 
-    def light_map(self, a, b, area):
-        """How much brighter or darker each part of the chute got, as a smooth curve.
-
-        Light from a window or a lamp changes smoothly across the chute, an item doesn't.
-        So it fits a gentle curve to the change, ignoring the spots that fit worst (the item).
-        """
-        t = self.terms[area][::7]
-        ratio = ((a[area] + 4) / (b[area] + 4))[::7]
-        keep = np.ones(len(t), dtype=bool)
-        for _ in range(3):
-            coef = np.linalg.lstsq(t[keep], ratio[keep], rcond=None)[0]
-            err = np.abs(t @ coef - ratio).max(1)
-            keep = err <= np.percentile(err, 70)
-        return np.clip(self.terms @ coef, 0.3, 3)
+    def match(self, frame):
+        """How well each spot's texture matches the empty chute: 1 = the same, 0 = something's covering it."""
+        t = self.texture(frame)
+        power = average(t * t, SPOT) + 0.5
+        return np.max([average(t * e, SPOT) / np.sqrt(power * p) for e, p in zip(self.moved, self.power)], axis=0)
 
     def find(self, frame):
-        """Return (left, top, right, bottom) as fractions of the photo, or None if nothing changed."""
-        a, b, area = self.prep(small(frame)), self.empty, self.area
-        b = b * self.light_map(a, b, area)             # undo changes in the light across the chute
-        d = a - b
-        # Keep only sharp changes. Light and shadows change gently across the chute, items have edges.
-        d = d - box_blur(d, SMOOTH)
-        light = d.mean(2)
-        # A shadow only makes things darker, so darker counts for less than brighter
-        light = np.where(light > 0, light, DARKER_COUNTS * light)
-        colour = np.max([blur(np.abs(d[:, :, c] - d.mean(2)), 1.2) for c in range(3)], axis=0)
-        ga, gb = a.mean(2), b.mean(2)
-        edges = np.zeros((H, W), dtype=np.float32)
-        lap = [np.abs(4 * g[1:-1, 1:-1] - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:]) for g in (ga, gb)]
-        edges[1:-1, 1:-1] = np.maximum(lap[0] - lap[1], 0)              # catches white things on a white chute
-        change = 1.6 * colour + 0.75 * blur(np.abs(light), 1.2) + 2.5 * blur(edges * 8, 2) / 8
-        m = grow(shrink_mask((change > CHANGE) & area, 3), 3)
-        labels, n = blobs(grow(m, 13))
+        """Return (left, top, right, bottom) as fractions of the photo, or None if the chute is empty."""
+        m = self.match(frame)
+        gone = grow(shrink_mask((m < GONE) & self.area, 3), 3)
+        item = gone | ((m < DOUBTFUL) & self.area)
+        labels, n = blobs(grow(item, 3))
         if n == 0:
             return None
-        size = np.array([(change * (m & (labels == i + 1))).sum() for i in range(n)])
-        if size.max() < 700:
+        size = np.bincount((labels * gone).ravel(), minlength=n + 1)[1:]
+        if size.max() < SMALLEST:
             return None
-        ys, xs = np.nonzero(m & np.isin(labels, 1 + np.nonzero(size > 0.25 * size.max())[0]))
+        ys, xs = np.nonzero(item & np.isin(labels, 1 + np.nonzero(size > 0.25 * size.max())[0]))
         return (np.percentile(xs, 0.5) / W, np.percentile(ys, 0.5) / H,
                 np.percentile(xs, 99.5) / W, np.percentile(ys, 99.5) / H)
 
